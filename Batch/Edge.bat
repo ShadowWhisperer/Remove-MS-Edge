@@ -770,38 +770,89 @@ echo function main() {^
 function Unlock-Packages($pkgs, [ref]$rslt) {^
 	"[Unlock-Packages()]`nstopping services"%psl_dbg%;^
 	$rslt.Value = $false;^
-	Stop-Service StateRepository -Force;^
-	^
-	"acessing db files"%psl_dbg%;^
-	takeown /f "$env:LOC_APPREPO_DB";^
-	takeown /f "$env:LOC_APPREPO_DB`-shm";^
-	takeown /f "$env:LOC_APPREPO_DB`-wal";^
-	icacls "$env:LOC_APPREPO_DB*" /grant "$env:UserName`:F" /c;^
-	^
-	"unlocking"%psl_dbg%;^
-	$con = [System.Data.SQLite.SQLiteConnection]::new("Data Source=$env:LOC_APPREPO_DB");^
-	$con.Open();^
-	$cmd = $con.CreateCommand();^
-	$cmd.CommandText = "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='Package' AND name LIKE'%%AFTER%%' AND name LIKE'%%UPDATE%%'";^
-	$res = $cmd.ExecuteReader();^
-	$trgs = @{};^
-	while ($res.Read()) { $trgs[$res.GetString(0)] = $res.GetString(1) } $res.Close();^
-	^
-	try {^
-		foreach ($trg_name in $trgs.Keys) { $cmd.CommandText = "DROP TRIGGER $trg_name"; $cmd.ExecuteNonQuery() }^
-		foreach ($pkg in $pkgs) {^
-			"package: $pkg"%psl_dbg%;^
-			$cmd.CommandText = "UPDATE Package SET IsInbox=0 WHERE PackageFullName='$pkg'"; $cmd.ExecuteNonQuery();^
-			reg delete "$env:REG_APPX_STORE\InboxApplications\$pkg" /f;^
+	$svc = Get-Service StateRepository -ErrorAction SilentlyContinue;^
+	if (!$svc) { "StateRepository service not found - skipping unlock"%psl_dbg%; "[Unlock-Packages().end]"%psl_dbg%; return };^
+	$was_running = $svc.Status -eq 'Running';^
+	if ($was_running) {^
+		try {^
+			Stop-Service StateRepository -Force -ErrorAction Stop;^
+			$svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))^
 		}^
-		foreach ($trg_query in $trgs.Values) { $cmd.CommandText = $trg_query; $cmd.ExecuteNonQuery() }^
-		"unlocked"%psl_dbg%;^
-		$rslt.Value = $true^
+		catch {^
+			"cannot stop StateRepository - skipping unlock to keep AppX deployment working"%psl_dbg%;^
+			$_%psl_dbg%;^
+			if ($svc.Status -ne 'Stopped') { try { Start-Service StateRepository -ErrorAction Stop } catch { $_%psl_dbg% } };^
+			"[Unlock-Packages().end]"%psl_dbg%;^
+			return^
+		}^
+	}^
+	$db_files = @();^
+	foreach ($f in @("$env:LOC_APPREPO_DB", "$env:LOC_APPREPO_DB`-shm", "$env:LOC_APPREPO_DB`-wal")) { if (Test-Path $f) { $db_files += $f } };^
+	$saved_acls = @{};^
+	foreach ($f in $db_files) { $acl = Get-Acl $f; $saved_acls[$f] = @{ Owner = $acl.Owner; Sddl = $acl.Sddl } };^
+	try {^
+		"acessing db files"%psl_dbg%;^
+		foreach ($f in $db_files) { takeown /f "$f" };^
+		icacls "$env:LOC_APPREPO_DB*" /grant "$env:UserName`:F" /c;^
+		^
+		"unlocking"%psl_dbg%;^
+		$trgs = @{};^
+		$con = [System.Data.SQLite.SQLiteConnection]::new("Data Source=$env:LOC_APPREPO_DB");^
+		$con.Open();^
+		try {^
+			$cmd = $con.CreateCommand();^
+			$cmd.CommandText = "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='Package' AND name LIKE'%%AFTER%%' AND name LIKE'%%UPDATE%%'";^
+			$res = $cmd.ExecuteReader();^
+			while ($res.Read()) { $trgs[$res.GetString(0)] = $res.GetString(1) };^
+			$res.Close();^
+			foreach ($trg_name in $trgs.Keys) { $cmd.CommandText = "DROP TRIGGER $trg_name"; $cmd.ExecuteNonQuery() };^
+			foreach ($pkg in $pkgs) {^
+				"package: $pkg"%psl_dbg%;^
+				$cmd.CommandText = "UPDATE Package SET IsInbox=0 WHERE PackageFullName='$pkg'"; $cmd.ExecuteNonQuery();^
+				reg delete "$env:REG_APPX_STORE\InboxApplications\$pkg" /f;^
+			}^
+			"unlocked"%psl_dbg%;^
+			$rslt.Value = $true^
+		}^
+		catch { $_%psl_dbg%; "unlocking failed"%psl_dbg% }^
+		finally {^
+			"restoring triggers"%psl_dbg%;^
+			try {^
+				if (!$cmd) { $cmd = $con.CreateCommand() };^
+				$existing_trgs = @{};^
+				$cmd2 = $con.CreateCommand();^
+				$cmd2.CommandText = "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='Package'";^
+				$res2 = $cmd2.ExecuteReader();^
+				while ($res2.Read()) { $existing_trgs[$res2.GetString(0)] = $true };^
+				$res2.Close();^
+				foreach ($trg_name in $trgs.Keys) { if (!$existing_trgs.ContainsKey($trg_name)) { $cmd.CommandText = $trgs[$trg_name]; $cmd.ExecuteNonQuery() } }^
+			}^
+			catch { $_%psl_dbg% };^
+			try { $con.Close() } catch { $_%psl_dbg% }^
+		}^
 	}^
 	catch { $_%psl_dbg%; "unlocking failed"%psl_dbg% }^
-	^
-	$con.Close();^
-	"[Unlock-Packages().end]"%psl_dbg%^
+	finally {^
+		"restoring db file permissions"%psl_dbg%;^
+		foreach ($f in $saved_acls.Keys) {^
+			icacls "$f" /setowner "$($saved_acls[$f].Owner)";^
+			$restore_acl = New-Object System.Security.AccessControl.FileSecurity;^
+			$restore_acl.SetSecurityDescriptorSddlForm($saved_acls[$f].Sddl, [System.Security.AccessControl.AccessControlSections]::Access);^
+			try { Set-Acl -Path "$f" -AclObject $restore_acl } catch { $_%psl_dbg% }^
+		}^
+		if ($was_running) {^
+			try {^
+				Start-Service StateRepository -ErrorAction Stop;^
+				(Get-Service StateRepository).WaitForStatus('Running', [TimeSpan]::FromSeconds(60));^
+				"StateRepository restarted"%psl_dbg%^
+			}^
+			catch {^
+				"failed to restart StateRepository: $_"%psl_dbg%;^
+				sc start StateRepository^
+			}^
+		}^
+		"[Unlock-Packages().end]"%psl_dbg%^
+	}^
 }^
 function RegCleanup-Package($pkg_fname_parts) {^
 	"[RegCleanup-Package()]`nregistry scan"%psl_dbg%;^
