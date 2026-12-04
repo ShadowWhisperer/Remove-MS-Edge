@@ -174,6 +174,13 @@ echo packages queried %bat_dbg%
 
 
 
+REM WebView2 Runtime is updated by Edge Update and finds its files through Edge Update registry keys.
+REM Detect it before anything is removed: when installed, Edge Update itself must be kept.
+echo [wv2_detect()] %bat_dbg%
+call :wv2_detect %bat_log%
+
+
+
 REM #Uninstall
 echo [uninstall()] %bat_dbg%
 echo - Removing Edge
@@ -239,17 +246,19 @@ REM Delete Edge empty folders
 echo [cleanup().edge.dirs] %bat_dbg%
 rd /s /q "%x86ProgramsFolder%\Microsoft\Edge" %bat_log%
 call :edgecore_cleanup %bat_log%
-rd /s /q "%x86ProgramsFolder%\Microsoft\EdgeUpdate" %bat_log%
+REM Edge Update (folders, tasks, services) is kept when WebView2 Runtime is installed, it is the only way WebView2 gets updated
+if not defined webview2_ver rd /s /q "%x86ProgramsFolder%\Microsoft\EdgeUpdate" %bat_log%
 rd /s /q "%x86ProgramsFolder%\Microsoft\Temp" %bat_log%
-rd /s /q "%AllUsersProfile%\Microsoft\EdgeUpdate" %bat_log%
+if not defined webview2_ver rd /s /q "%AllUsersProfile%\Microsoft\EdgeUpdate" %bat_log%
 
 REM Delete Edge Update Tasks
 echo [cleanup().edge.tasks] %bat_dbg%
-for /f "tokens=1 delims=," %%n in ('schtasks /query /fo csv') do ( call :task_remove "%%~n" %bat_log% )
+if not defined webview2_ver for /f "tokens=1 delims=," %%n in ('schtasks /query /fo csv') do ( call :task_remove "%%~n" %bat_log% )
 
 REM Delete Edge Update Services
 echo [cleanup().edge.services] %bat_dbg%
-set "service_names=edgeupdate edgeupdatem microsoftedgeelevationservice"
+set "service_names=microsoftedgeelevationservice"
+if not defined webview2_ver set "service_names=edgeupdate edgeupdatem %service_names%"
 for %%n in (%service_names%) do ( call :service_remove "%%~n" %bat_log% )
 
 REM Delete Desktop, StartMenu and TaskBar shortcuts; cleanup user registry
@@ -297,22 +306,17 @@ echo [extra_cleanup()] %bat_dbg%
 REM Registry
 echo [extra_cleanup().registry.regular] %bat_dbg%
 
-REM -- Backup keys that are need for :edgecore_cleanup
-set "wv2_guid={F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-reg export "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\%wv2_guid%" "%TEMP%\wv2_wow.reg" /y %bat_log%
-reg export "HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\%wv2_guid%" "%TEMP%\wv2_native.reg" /y %bat_log%
-
-reg delete "HKLM\SOFTWARE\Classes\AppID\MicrosoftEdgeUpdate.exe" /f %bat_log%
+if not defined webview2_ver reg delete "HKLM\SOFTWARE\Classes\AppID\MicrosoftEdgeUpdate.exe" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Classes\AppID\{1FCBE96C-1697-43AF-9140-2897C7C69767}" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{9459C573-B17A-45AE-9F64-1857B5D58CEE}" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\Edge" /f %bat_log%
-reg delete "HKLM\SOFTWARE\Microsoft\EdgeUpdate" /f %bat_log%
+call :edgeupdate_reg_cleanup "HKLM\SOFTWARE\Microsoft" %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\MicrosoftEdge" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MicrosoftEdgeUpdate.exe" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\Internet Explorer\EdgeDebugActivation" /f %bat_log%
 reg delete "HKLM\SOFTWARE\Microsoft\Internet Explorer\EdgeIntegration" /f %bat_log%
 reg delete "HKLM\SOFTWARE\WOW6432Node\Microsoft\Edge" /f %bat_log%
-reg delete "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" /f %bat_log%
+call :edgeupdate_reg_cleanup "HKLM\SOFTWARE\WOW6432Node\Microsoft" %bat_log%
 reg delete "HKLM\SOFTWARE\WOW6432Node\Microsoft\MicrosoftEdge" /f %bat_log%
 
 set "reg_HKLM_keys_del="
@@ -324,10 +328,6 @@ set "reg_HKLM_keys_del=%reg_HKLM_keys_del%\\SOFTWARE\WOW6432Node\Microsoft\Windo
 set "reg_HKLM_keys_del=%reg_HKLM_keys_del%\\SOFTWARE\Microsoft\WindowsRuntime\Server\Windows.Internal.WebRuntime.BCHostServer" %bat_log%
 set "reg_HKLM_keys_del=%reg_HKLM_keys_del%\\SOFTWARE\Microsoft\WindowsRuntime\Server\Windows.Internal.WebRuntime.ContentProcessServer" %bat_log%
 set "reg_HKLM_keys_del=%reg_HKLM_keys_del%\\SOFTWARE\Microsoft\WindowsRuntime\Server\Windows.Internal.WebRuntime.F12Server" %bat_log%
-
-REM -- Restore above keys :edgecore_cleanup
-if exist "%TEMP%\wv2_wow.reg" reg import "%TEMP%\wv2_wow.reg" %bat_log% & del /f /q "%TEMP%\wv2_wow.reg"
-if exist "%TEMP%\wv2_native.reg" reg import "%TEMP%\wv2_native.reg" %bat_log% & del /f /q "%TEMP%\wv2_native.reg"
 
 echo [extra_cleanup().registry.inaccessible] %bat_dbg%
 call :reg_HKLM_keys_access_and_delete %bat_log%
@@ -520,17 +520,8 @@ echo [service_remove().end] %cll_dbg%
 exit /b 0
 
 
-REM EdgeCore holds the actual Edge/WebView2 engine binaries: each installed
-REM version (Edge browser and/or WebView2 Runtime) gets its own subfolder there.
-REM This script does not touch WebView2, but a blanket "rd /s /q" on EdgeCore
-REM deletes WebView2's active engine files too, breaking it (and anything
-REM depending on it, e.g. Windows Search, many Electron/embedded-browser apps).
-REM Only delete subfolders that do not match the currently registered WebView2
-REM Runtime version.
-:edgecore_cleanup
-echo [edgecore_cleanup()] %cll_dbg%
-if not exist "%x86ProgramsFolder%\Microsoft\EdgeCore" goto _edgecore_cleanup.end
-
+REM find version of the system-level WebView2 Runtime, result is stored in webview2_ver (empty when not installed)
+:wv2_detect
 set "webview2_ver="
 for /f "tokens=2,*" %%a in ('reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv 2^>NUL ^| findstr /i "REG_SZ"') do set "webview2_ver=%%b"
 if not defined webview2_ver (
@@ -543,6 +534,41 @@ if not defined webview2_ver (
 	for /f "tokens=2,*" %%a in ('reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView" /v DisplayVersion 2^>NUL ^| findstr /i "REG_SZ"') do set "webview2_ver=%%b"
 )
 echo webview2_ver: "%webview2_ver%" %cll_dbg%
+exit /b 0
+
+
+REM remove Edge Update registration located under the parent key given as argument (HIVE\SOFTWARE\Microsoft or its WOW6432Node twin)
+REM WebView2 Runtime locates itself via Clients\{GUID} and ClientState\{GUID} subkeys of Edge Update: lose them and apps report
+REM "Could not find the WebView2 Runtime" while the installer refuses to reinstall.
+REM So when that registration holds WebView2 Runtime, remove only the entries of Edge browser channels and keep the rest.
+:edgeupdate_reg_cleanup
+echo [edgeupdate_reg_cleanup()] "%~1" %cll_dbg%
+reg query "%~1\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" /v pv >NUL 2>&1
+if %errorlevel% neq 0 (
+	reg delete "%~1\EdgeUpdate" /f
+	goto _edgeupdate_reg_cleanup.end
+)
+REM Edge Stable, Beta, Dev, Canary, Internal
+for %%g in ({56EB18F8-B008-4CBD-B6D2-8C97FE7E9062} {2CD8A007-E189-409D-A2C8-9AF4EF3C72AA} {0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10} {65C35B14-6C1D-4122-AC46-7148CC9D6497} {BE59E8FD-089A-411B-A3B0-051D9E417818}) do (
+	reg delete "%~1\EdgeUpdate\Clients\%%g" /f
+	reg delete "%~1\EdgeUpdate\ClientState\%%g" /f
+)
+
+:_edgeupdate_reg_cleanup.end
+echo [edgeupdate_reg_cleanup().end] %cll_dbg%
+exit /b 0
+
+
+REM EdgeCore holds the actual Edge/WebView2 engine binaries: each installed
+REM version (Edge browser and/or WebView2 Runtime) gets its own subfolder there.
+REM A blanket "rd /s /q" on EdgeCore deletes WebView2's active engine files too,
+REM breaking it (and anything depending on it, e.g. Windows Search, many
+REM Electron/embedded-browser apps).
+REM Only delete subfolders that do not match the currently registered WebView2
+REM Runtime version (webview2_ver, see :wv2_detect).
+:edgecore_cleanup
+echo [edgecore_cleanup()] %cll_dbg%
+if not exist "%x86ProgramsFolder%\Microsoft\EdgeCore" goto _edgecore_cleanup.end
 
 REM If unknown in-use version, don't delete anything.
 if not defined webview2_ver (
@@ -614,13 +640,13 @@ echo main hive ready %cll_dbg%
 
 echo cleanup main hive %cll_dbg%
 reg delete "HKU\%1\SOFTWARE\Microsoft\Edge" /f
-reg delete "HKU\%1\SOFTWARE\Microsoft\EdgeUpdate" /f
+call :edgeupdate_reg_cleanup "HKU\%1\SOFTWARE\Microsoft"
 reg delete "HKU\%1\SOFTWARE\Microsoft\MicrosoftEdge" /f
 reg delete "HKU\%1\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MicrosoftEdgeUpdate.exe" /f
 reg delete "HKU\%1\SOFTWARE\Microsoft\Internet Explorer\EdgeDebugActivation" /f
 reg delete "HKU\%1\SOFTWARE\Microsoft\Internet Explorer\EdgeIntegration" /f
 reg delete "HKU\%1\SOFTWARE\WOW6432Node\Microsoft\Edge" /f
-reg delete "HKU\%1\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" /f
+call :edgeupdate_reg_cleanup "HKU\%1\SOFTWARE\WOW6432Node\Microsoft"
 reg delete "HKU\%1\SOFTWARE\WOW6432Node\Microsoft\MicrosoftEdge" /f
 
 reg delete "HKU\%1\SOFTWARE\Microsoft\Windows\Shell\Associations\UrlAssociations\microsoft-edge" /f
